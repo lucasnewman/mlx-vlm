@@ -7,11 +7,11 @@ import mlx.nn as nn
 
 from ...adapter_utils import _quantization_config
 from ...speculative.ops.solospec import VERIFY_WIDTH
+from ...speculative.ops.tree_attention import TreeAttention
 from ...speculative.solospec.adapter import draft_linear, fold_projection
 from ...speculative.solospec.backend import SoloSpecBackend
 from ..activations import swiglu
 from .speculative_verifier import supports_exact_verification, verify_block
-from .tree_attention import TreeAttention
 
 
 class _PackedDraftLayer(nn.Module):

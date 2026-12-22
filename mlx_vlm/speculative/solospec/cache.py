@@ -46,10 +46,31 @@ class _DenseTransaction:
         self.positions = None
 
 
+class DenseTreeTransaction(_DenseTransaction):
+    """Commit an arbitrary tree path and allow the caller to stop mid-path."""
+
+    def __init__(self, ops, cache, length):
+        super().__init__(cache, length)
+        self.ops = ops
+        self.kv = self.cache = cache
+        self.start = ops.offset(cache)
+
+    def commit_path(self, path):
+        self.ops.compact_path(self.kv, self.start, path)
+        self.commit(len(path))
+
+    def trim(self, count):
+        self.ops.trim(self.kv, count)
+
+
 class DenseCache:
     """Default cache policy for models with one full KV cache per layer."""
 
     transaction = _DenseTransaction
+
+    @classmethod
+    def tree_transaction(cls, cache, length):
+        return DenseTreeTransaction(cls, cache, length)
 
     @staticmethod
     def validate(cache):
@@ -60,9 +81,11 @@ class DenseCache:
     def for_training(layers, capacity):
         return [StaticPrefixKVCache(capacity) for _ in range(layers)]
 
-    @staticmethod
-    def draft_prefix(cache):
-        return [_DraftPrefix.from_prefix(c) for c in cache]
+    draft_layer = staticmethod(_DraftPrefix.from_prefix)
+
+    @classmethod
+    def draft_prefix(cls, cache):
+        return [cls.draft_layer(c) for c in cache]
 
     @staticmethod
     def offset(cache):

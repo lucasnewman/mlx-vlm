@@ -483,10 +483,12 @@ python -m mlx_vlm.generate \
 
 ### SoloSpec
 
-SoloSpec uses an attention adapter to propose tokens and a LiteTree head to
+SoloSpec uses a draft adapter to propose tokens and a LiteTree head to
 rank possible continuations. The original model verifies the tree and chooses
-the next tokens. Use a supported dense BF16 Qwen3 checkpoint on Apple silicon
-with Metal and the same model revision you used for training.
+the next tokens. Use Apple silicon with Metal and the same dense BF16
+checkpoint revision you used for training. Supported targets include
+`mlx-community/Qwen3-0.6B-bf16` and `Qwen/Qwen3.5-0.8B`. Each checkpoint
+needs its own adapter and LiteTree head.
 
 Start with a [trained drafter](training.md#solospec). Keep `adapter_config.json`,
 `adapters.safetensors` and `lite.safetensors` in the same directory. The CLI
@@ -502,6 +504,10 @@ python -m mlx_vlm.generate \
   --draft-model adapters/solospec --draft-bits 4 \
   --temperature 0 --no-enable-thinking --max-tokens 96 --prompt "Name three colors."
 ```
+
+For Qwen3.5, use `--model Qwen/Qwen3.5-0.8B --draft-model adapters/solospec-qwen35`
+with the directory you trained for that checkpoint. SoloSpec accepts text
+prompts only, including on models with a vision encoder.
 
 For temperature sampling, set `--seed` for repeatable output. The example
 below samples from the full vocabulary. Adjust `--top-k` and `--top-p` to
@@ -542,7 +548,9 @@ for result in stream_generate(
     print(result.text, end="", flush=True)
 ```
 
-Use one unpadded text prompt at a time and a full, unquantized KV cache.
+Use one unpadded text prompt at a time. Leave the prompt cache at its
+default so the model can allocate full, unquantized KV layers and, for
+Qwen3.5, the convolution and recurrent states.
 Leave `--draft-block-size` unset so the adapter supplies its trained value.
 SoloSpec supports the built-in temperature, top-k and top-p sampler. It
 doesn't support server batches, custom samplers, logits processors or

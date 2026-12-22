@@ -80,9 +80,8 @@ class TreeBlock(SoloSpecBlock):
         )
         mx.async_eval(proposal, depth, paths, parents)
         cache_ops = self.backend.cache
-        start = cache_ops.offset(self.cache)
-        with cache_ops.transaction(self.cache, VERIFY_WIDTH) as txn:
-            logits = self.backend.verify_tree(proposal, depth, paths, self.cache)
+        with cache_ops.tree_transaction(self.cache, VERIFY_WIDTH) as txn:
+            logits = self.backend.verify_tree(proposal, depth, paths, txn.cache)
             if drafter.record_tree is not None:
                 drafter.record_tree(
                     *features, proposal[0], depth, paths, parents, logits
@@ -101,8 +100,8 @@ class TreeBlock(SoloSpecBlock):
                 tokens, parents.tolist(), target.tolist(), self.remaining
             )
             count = len(path)
-            cache_ops.compact_path(self.cache, start, path)
-            txn.commit(count)
+            txn.commit_path(path)
+        self.transaction = txn
         self.remaining -= count
         self.pending = target[path[-1] : path[-1] + 1].reshape(1, 1)
         if self.remaining > 1:

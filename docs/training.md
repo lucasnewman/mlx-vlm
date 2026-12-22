@@ -86,13 +86,26 @@ model type, image token identifiers, and vocabulary size against the policy.
 ## SoloSpec
 
 [SoloSpec](https://nvlabs.github.io/SoloSpec/downloads/SoloSpec.pdf) trains
-a drafter from text prompts. First train the attention LoRA that proposes
-tokens. Then fit the LiteTree head that ranks those proposals. Both steps
-use the same frozen Qwen3 model to supply the targets.
+a drafter from text prompts. First train the LoRA that proposes tokens.
+Then fit the LiteTree head that ranks those proposals. Both steps use the
+same frozen base model to supply the targets.
 
-Use a supported dense BF16 Qwen3 checkpoint on Apple silicon with Metal.
-The examples below use `mlx-community/Qwen3-0.6B-bf16`. After installing
-the training extra, run the commands in the same shell from the repository root.
+Use a dense BF16 checkpoint on Apple silicon with Metal. After installing
+the training extra, choose one pair of settings and run the commands in
+the same shell from the repository root.
+
+```sh
+# Qwen3
+MODEL=mlx-community/Qwen3-0.6B-bf16
+DRAFT=adapters/solospec
+
+# For Qwen3.5, use these two settings instead
+# MODEL=Qwen/Qwen3.5-0.8B
+# DRAFT=adapters/solospec-qwen35
+```
+
+Train a separate adapter and head for each base revision. Both models use
+text prompts only. The vision encoder stays frozen on Qwen3.5.
 
 ### Prepare prompts
 
@@ -113,12 +126,9 @@ For a longer run, set `DATA` to the path of your own JSONL file with prompts
 representative of your workload and increase `--iters`.
 Keep separate prompts for testing the trained drafter.
 
-### 1. Train the attention adapter
+### 1. Train the draft adapter
 
 ```sh
-MODEL=mlx-community/Qwen3-0.6B-bf16
-DRAFT=adapters/solospec
-
 python -m mlx_vlm.train --algorithm solospec --model "$MODEL" \
   --data "$DATA" --output-path "$DRAFT" \
   --iters 8 --steps-per-report 2 --lora-rank 4 --lora-alpha 8 \
@@ -126,7 +136,10 @@ python -m mlx_vlm.train --algorithm solospec --model "$MODEL" \
 ```
 
 This writes `adapters.safetensors` and `adapter_config.json`. The trainer
-selects the query, key, value and output projections in every attention layer.
+selects the query, key, value and output projections in full-attention
+layers. On Qwen3.5 it also adapts the fused QKV, Z, B, A and output
+projections in Gated DeltaNet layers. Leave `--target-modules` unset to
+use the correct projections for your model.
 
 - `--iters` counts draft blocks. Use `--gradient-accumulation-steps` to
   process several blocks per optimizer update. Keep batch size 1, one
@@ -179,6 +192,7 @@ before fitting the head so the adapter is applied only to the draft.
 ```python
 import mlx.optimizers as optim
 from mlx_vlm import load
+from mlx_vlm.speculative.solospec.backend import get_backend
 from mlx_vlm.trainer import SoloSpecTrainingArgs, Trainer, prepare_model_for_training
 from mlx_vlm.trainer.vlm.solospec.train_litetree import train_litetree
 
@@ -187,7 +201,7 @@ directory = "adapters/solospec-python"
 rows = [{"prompt": "How does a compass work?"}, {"prompt": "What is 15% of 80?"}]
 model, processor = load(base)
 prepare_model_for_training(
-    model, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+    model, target_modules=get_backend(model).attention_projections,
     lora_rank=4, lora_alpha=8,
 )
 trainer = Trainer(

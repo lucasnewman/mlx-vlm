@@ -735,8 +735,8 @@ def _branching_tree():
 @pytest.mark.parametrize("length", [11, 1020, 1031, 4096])
 def test_tree_verification_matches_serial_branches_and_compacts_cache(length):
     from mlx_vlm.models.qwen3.speculative_verifier import verify_block
-    from mlx_vlm.models.qwen3.tree_attention import TreeAttention
     from mlx_vlm.speculative.cache_state import start_speculative_cache
+    from mlx_vlm.speculative.ops.tree_attention import TreeAttention
 
     lm = _bf16_target().eval().language_model
     _, depth, paths, _ = _branching_tree()
@@ -1085,3 +1085,211 @@ def test_generation_rejects_incompatible_requests_before_prefill(tmp_path):
                 draft_kind="solospec",
             )
         )
+
+
+def _hybrid_target():
+    from mlx_vlm.models import qwen3_5 as qwen
+
+    mx.random.seed(21)
+    text = qwen.TextConfig(
+        model_type="qwen3_5_text",
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=256,
+        vocab_size=1024,
+        max_position_embeddings=8192,
+        linear_num_value_heads=4,
+        linear_num_key_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+    )
+    vision = qwen.VisionConfig(
+        model_type="qwen3_5",
+        depth=1,
+        hidden_size=16,
+        intermediate_size=32,
+        out_hidden_size=256,
+        num_heads=1,
+        in_channels=3,
+        patch_size=2,
+        temporal_patch_size=1,
+        spatial_merge_size=1,
+        num_position_embeddings=4,
+    )
+    model = qwen.Model(
+        qwen.ModelConfig(text_config=text, vision_config=vision, model_type="qwen3_5")
+    )
+    model.set_dtype(mx.bfloat16)
+    return model.eval()
+
+
+def _assert_same_prefix(actual, expected):
+    for a, b in zip(actual, expected):
+        for x, y in zip(a.state, b.state):
+            assert mx.array_equal(x, y).item()
+
+
+@requires_metal
+def test_qwen35_gate_reductions_match_single_token_decode():
+    from mlx_vlm.models.qwen3_5.solospec_verifier import _project_gates
+
+    # Opposite halves expose differences in the order of FP32 accumulation,
+    # even after the narrow gate projections are rounded to BF16.
+    mx.random.seed(123)
+    half = mx.random.normal((1, 8, 512), dtype=mx.bfloat16)
+    x = mx.concatenate([half, half], axis=-1)
+    weights = []
+    for _ in range(2):
+        w = mx.random.normal((16, 512), dtype=mx.bfloat16)
+        weights.append(mx.concatenate([w, -w], axis=-1))
+    for actual, w in zip(_project_gates(x, *weights), weights):
+        serial = mx.concatenate([row @ w.T for row in mx.split(x, 8, axis=1)], axis=1)
+        assert mx.array_equal(actual, serial).item()
+
+
+@requires_metal
+def test_qwen35_tree_convolution_matches_decode_at_every_node():
+    from mlx_vlm.models.qwen3_5.solospec_verifier import _tree_conv
+
+    layer = _hybrid_target().language_model.layers[0].linear_attn
+    prefix = mx.random.normal((1, 3, layer.conv_dim), dtype=mx.bfloat16)
+    mixed = mx.random.normal((1, 8, layer.conv_dim), dtype=mx.bfloat16)
+    # The first channel is sensitive to reassociation of the four taps.
+    layer.conv1d.weight[0] = 1
+    prefix[0, :, 0] = mx.array([2**26, 1, -(2**26)], dtype=mx.bfloat16)
+    mixed[0, :, 0] = 1
+    _, depth, paths, _ = _branching_tree()
+    windows = []
+    outputs = []
+    histories = []
+    for d, path in zip(depth.tolist(), paths.tolist()):
+        nodes = path[: d + 1]
+        windows.append(([0, 1, 2] + [3 + i for i in nodes])[-4:])
+        samples = mx.concatenate([prefix, mixed[:, mx.array(nodes)]], axis=1)
+        outputs.append(layer._causal_conv1d_decode(samples[:, -4:]))
+        histories.append(samples[:, -3:])
+    conv, history = _tree_conv(prefix, mixed, layer.conv1d.weight, mx.array(windows))
+    assert mx.array_equal(conv, mx.concatenate(outputs, axis=1)).item()
+    assert mx.array_equal(history, mx.concatenate(histories, axis=0)).item()
+
+
+@requires_metal
+@pytest.mark.parametrize("length", [11, 1020, 1031])
+def test_qwen35_paths_match_serial_logits_and_recurrent_state(length):
+    model = _hybrid_target()
+    lm = model.language_model
+    backend = get_backend(model)
+    backend.validate_target()
+    _, depth, paths, _ = _branching_tree()
+    ids = mx.arange(11, 19)[None]
+    prefix = mx.arange(length)[None] % 1024
+
+    def reference(branch):
+        cache = lm.make_cache()
+        lm(prefix, cache=cache)
+        logits = [lm(ids[:, i : i + 1], cache=cache).logits[0, 0] for i in branch]
+        return cache, logits
+
+    cache, _ = reference([])
+    with backend.cache.tree_transaction(cache, 8) as txn:
+        logits = backend.verify_tree(ids, depth, paths, txn.cache)
+        txn.commit_path([0, 2, 5, 7])
+    for path in ([0, 1, 3, 4], [0, 1, 6], [0, 2, 5, 7]):
+        expected, rows = reference(path)
+        assert mx.array_equal(logits[mx.array(path)], mx.stack(rows)).item()
+    _assert_same_prefix(cache, expected)
+    txn.trim(2)
+    _assert_same_prefix(cache, reference([0, 2])[0])
+
+    with pytest.raises(RuntimeError, match="abort"):
+        with backend.cache.tree_transaction(cache, 8) as txn:
+            backend.verify_tree(ids, depth, paths, txn.cache)
+            raise RuntimeError("abort")
+    _assert_same_prefix(cache, reference([0, 2])[0])
+
+
+@requires_metal
+def test_qwen35_training_and_litetree(tmp_path):
+    trainer = make_trainer(tmp_path, model=_hybrid_target(), block_size=16)
+    backend = get_backend(trainer.model)
+    weights = dict(tree_flatten(trainer.model.trainable_parameters()))
+    assert len(weights) == (3 * 5 + 4) * 2
+    assert set(weights) == {
+        f"{n}.lora_{suffix}" for n in backend.projection_names() for suffix in "ab"
+    }
+    rollout = next(trainer.task.batches(trainer.train_dataset))
+    prefix = [tuple(layer.state) for layer in rollout.cache]
+    rollout.draft(trainer.model)
+    assert all(
+        x is y or mx.array_equal(x, y).item()
+        for c, old in zip(rollout.cache, prefix)
+        for x, y in zip(c.state, old)
+    )
+    trainer.train()
+    resumed = load_solospec_adapter(_hybrid_target(), tmp_path)
+    for key, w in tree_flatten(resumed.trainable_parameters()):
+        if key.endswith("lora_b"):
+            assert mx.any(w).item(), key
+
+    model = _hybrid_target()
+    train_litetree(
+        model,
+        Tokenizer(),
+        tmp_path,
+        [{"prompt": "Hi"}],
+        max_tokens=8,
+        epochs=1,
+        draft_bits=4,
+    )
+    for bits in (None, 4):
+        draft, _ = load_drafter(tmp_path, target_model=model, draft_bits=bits)
+        for temp in (0, 1):
+            opts = dict(
+                temperature=temp, seed=123, top_p=1.0, top_k=0, prefill_step_size=2
+            )
+            serial = [t for t, _ in _steps(model, None, **opts)]
+            assert [t for t, _ in _steps(model, draft, **opts)] == serial
+            assert draft.accept_lens
+        with pytest.raises(ValueError, match="recurrent cache"):
+            list(
+                _steps(
+                    model,
+                    draft,
+                    prompt_cache=[KVCache() for _ in model.language_model.layers],
+                )
+            )
+
+
+@requires_metal
+def test_qwen35_cancellation_resumes_at_streamed_node(tmp_path):
+    from mlx_vlm.speculative.solospec.tree import TreeBlock
+
+    make_trainer(tmp_path, model=_hybrid_target(), block_size=16).save_adapter()
+    _save_head(tmp_path, 256)
+    model = _hybrid_target()
+    lm = model.language_model
+    draft, _ = load_drafter(tmp_path, target_model=model)
+    cache = lm.make_cache()
+    # Force the verifier's path through nodes 0,2,5,7 without changing the
+    # actual logits or blanking out the recurrent state.
+    with (
+        patch.object(TreeBlock, "propose", return_value=(_branching_tree(), None)),
+        patch(
+            "mlx_vlm.speculative.solospec.tree.accepted_path", return_value=[0, 2, 5, 7]
+        ),
+    ):
+        stream = _steps(model, draft, prompt_cache=cache)
+        next(stream)
+        next(stream)
+        stream.close()
+    serial = lm.make_cache()
+    lm(mx.array([[1, 2, 3]]), cache=serial)
+    for token in [0, 0]:
+        lm(mx.array([[token]]), cache=serial)
+    _assert_same_prefix(cache, serial)

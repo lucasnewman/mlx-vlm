@@ -10,7 +10,7 @@
 | `dpo` | `prompt`, `chosen`, `rejected` | Compares against a frozen copy of the model, which keeps it close to its original behaviour. | Loads the model twice |
 | `grpo` | `prompt`, `answer`, and a reward function | The model writes several answers per step and is rewarded for better ones. | Slowest: generates every step |
 | `ppo` | `prompt`, `answer`, and a reward function | Reuses sampled answers for multiple clipped policy updates. | Stores a buffer of rollouts |
-| `solospec` | Text `prompt` or messages ending in a user request | Trains an attention adapter for dense BF16 Qwen3 on Metal. | Online generation, then a separate LiteTree fit |
+| `solospec` | Text `prompt` or messages ending in a user request | Trains a draft adapter. | Online generation, then a separate LiteTree fit |
 
 ## Choosing
 

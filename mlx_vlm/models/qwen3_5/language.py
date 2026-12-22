@@ -1161,7 +1161,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         weight = cached[1]
         return _qwen3_5_decode_depthwise_conv(conv_input, weight)
 
-    def _normalize_qk(self, q: mx.array, k: mx.array):
+    @staticmethod
+    def _normalize_qk(q: mx.array, k: mx.array):
         inv_scale = k.shape[-1] ** -0.5
         # Upstream L2 normalization adds epsilon to the sum of squares;
         # RMSNorm adds it to the mean, so divide epsilon by the head width.
@@ -1501,7 +1502,7 @@ class LanguageModel(nn.Module):
     ) -> bool:
         del input_ids, inputs_embeds, prompt_cache
         prefill_kwargs = prefill_kwargs or {}
-        if draft_model is None:
+        if draft_model is None or draft_kind == "solospec":
             return True
         if draft_kind == "mtp":
             return bool(prefill_kwargs.get("return_hidden", False)) and bool(
@@ -2046,7 +2047,10 @@ class LanguageModel(nn.Module):
         return self.model.layers
 
     def make_cache(self):
-        return [ArraysCache(size=2) if l.is_linear else KVCache() for l in self.layers]
+        return [
+            ArraysCache(size=2) if layer.is_linear else KVCache()
+            for layer in self.layers
+        ]
 
     @property
     def head_dim(self):

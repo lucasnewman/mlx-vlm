@@ -28,11 +28,15 @@ class SoloSpecBackend(ABC):
     def projection_name(self, index, key):
         """Return the fully qualified LoRA module name for one projection."""
 
+    def layer_projections(self, index):
+        """Select projections for one layer, including mixed decoder stacks."""
+        return self.attention_projections
+
     def projection_names(self):
         return [
             self.projection_name(i, key)
-            for key in self.attention_projections
             for i in range(self.num_layers)
+            for key in self.layer_projections(i)
         ]
 
     def forward(self, tokens, cache, *, embeddings=None):
@@ -58,8 +62,9 @@ class SoloSpecBackend(ABC):
 def backend_types() -> dict[str, type[SoloSpecBackend]]:
     # Import model code only when the SoloSpec interface is used.
     from ...models.qwen3.solospec import Qwen3Backend
+    from ...models.qwen3_5.solospec import Qwen3_5Backend
 
-    return {"qwen3": Qwen3Backend}
+    return {"qwen3": Qwen3Backend, "qwen3_5": Qwen3_5Backend}
 
 
 def get_backend(model) -> SoloSpecBackend:

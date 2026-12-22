@@ -106,7 +106,8 @@ class SoloSpecDrafter:
                     yield token, None
             finally:
                 if unseen:
-                    self.backend.cache.trim(cache, unseen)
+                    state.transaction.trim(unseen)
+                state.transaction = None
                 _record_speculative_round(self, kept - 1 - unseen, draft_count)
             if state.remaining:
                 yield state.pending.item(), None
