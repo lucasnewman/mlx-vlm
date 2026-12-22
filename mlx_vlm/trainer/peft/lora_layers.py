@@ -9,6 +9,9 @@ from ...models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 
 
 class LoRALinear(nn.Module):
+    # SoloSpec binds a per-model ContextVar. Ordinary LoRAs are always active.
+    _draft_mode = None
+
     @staticmethod
     def from_base(
         linear: nn.Linear,
@@ -32,6 +35,8 @@ class LoRALinear(nn.Module):
         return lora_lin
 
     def fuse(self, dequantize: bool = False):
+        if self._draft_mode is not None:
+            raise ValueError("A SoloSpec adapter cannot be fused into the verifier.")
         linear = self.linear
         bias = "bias" in linear
         weight = linear.weight
@@ -99,6 +104,8 @@ class LoRALinear(nn.Module):
 
     def __call__(self, x):
         y = self.linear(x)
+        if self._draft_mode is not None and not self._draft_mode.get():
+            return y
         z = (self.dropout(x) @ self.lora_a) @ self.lora_b
         return y + (self.scale * z).astype(x.dtype)
 

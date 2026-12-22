@@ -801,6 +801,7 @@ _ROW_FORMATS = (
     ("conversations", {"conversations"}, ("sft",)),
     ("question_answer", {"question", "answer"}, ("sft",)),
     ("text", {"text"}, ("uft",)),
+    ("prompt", {"prompt"}, ("solospec",)),
 )
 _SAMPLE_ROWS = 2000
 

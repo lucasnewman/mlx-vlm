@@ -152,6 +152,11 @@ def _chunked_prefill_enabled(
     if any(getattr(candidate, "no_chunked_prefill", False) for candidate in candidates):
         return False
 
+    # Match the greedy split before the last prompt token. SoloSpec consumes
+    # only the KV prefix and does not need hidden states from earlier chunks.
+    if draft_kind == "solospec":
+        return True
+
     # Hidden-state speculative prefill is model-contract dependent. Keep unknown
     # target models conservative unless they expose a chunked_prefill_policy.
     return draft_model is None

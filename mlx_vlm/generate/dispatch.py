@@ -601,11 +601,31 @@ def parse_arguments():
         "--draft-kind",
         type=str,
         default=None,
-        choices=["dflash", "eagle3", "mtp"],
+        choices=["dflash", "eagle3", "mtp", "solospec"],
         help="Drafter family. Supported: 'dflash' (Qwen3.5 DFlash), "
         "'eagle3' (Speculators/SGLang EAGLE-3), "
+        "'solospec' (draft adapter with LiteTree), "
         "'mtp' (native Multi-Token Prediction / Assistant model). "
         "Default: auto-detected from the drafter's HF model_type.",
+    )
+    parser.add_argument(
+        "--solospec-litetree",
+        metavar="PATH",
+        help="Override the default lite.safetensors head beside the SoloSpec adapter.",
+    )
+    parser.add_argument(
+        "--solospec-hedge",
+        type=float,
+        metavar="WEIGHT",
+        help="Gumbel hedge weight for sampled SoloSpec trees (default 0.5). "
+        "Use 0 for unhedged sampling.",
+    )
+    parser.add_argument(
+        "--draft-bits",
+        type=int,
+        choices=[4],
+        default=None,
+        help="Quantize only the SoloSpec draft to 4 bits.",
     )
     parser.add_argument(
         "--draft-block-size",
@@ -662,7 +682,18 @@ def parse_arguments():
         help="Token that marks the end of a thinking block (default: %(default)s).",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.solospec_hedge is not None and not 0 <= args.solospec_hedge <= 1:
+        parser.error("--solospec-hedge must be between 0 and 1")
+    if (
+        args.solospec_litetree is not None
+        or args.solospec_hedge is not None
+        or args.draft_bits is not None
+    ) and (not args.draft_model or args.draft_kind not in (None, "solospec")):
+        parser.error(
+            "--draft-bits and --solospec-* options require a SoloSpec --draft-model"
+        )
+    return args
 
 
 def normalize_resize_shape(
@@ -1161,6 +1192,9 @@ def stream_generate(
 
             # Stop generation if the token is in the eos_token_ids
             if tokenizer.stopping_criteria(token):
+                if kwargs.get("draft_kind") == "solospec":
+                    # Drop the rest of the verified block before saving the prefix.
+                    gen.close()
                 finish_reason = "stop"
                 break
 
@@ -1457,6 +1491,9 @@ def main():
         draft_model, resolved_kind = load_drafter(
             args.draft_model,
             kind=args.draft_kind,
+            draft_bits=args.draft_bits,
+            solospec_litetree=args.solospec_litetree,
+            solospec_hedge=args.solospec_hedge,
             trust_remote_code=args.trust_remote_code,
         )
         if args.draft_kind is None:
@@ -1470,12 +1507,17 @@ def main():
         try:
             validate_drafter_compatibility(model, draft_model, args.draft_kind)
         except ValueError as e:
+            if args.draft_kind == "solospec":
+                raise
             print(
                 "Speculative drafter is incompatible with the target model; "
                 f"falling back to autoregressive generation. {e}"
             )
             draft_model = None
             args.draft_kind = None
+        if args.draft_kind == "solospec":
+            precision = "4-bit" if draft_model.draft_bits else "BF16"
+            print(f"  → SoloSpec LiteTree, {precision} draft, exact verification.")
 
     prompt = args.prompt
 
@@ -1714,6 +1756,16 @@ def main():
         if args.prefill_step_size is not None:
             gen_kwargs["prefill_step_size"] = args.prefill_step_size
         gen_kwargs.update(diffusion_kwargs_from_args(args, config))
+        # Preserve the serial reference's per-position draws with and without a tree.
+        if (
+            getattr(args, "seed", None) is not None
+            and args.temperature > 0
+            and args.draft_kind in (None, "solospec")
+        ):
+            from ..speculative.solospec.backend import backend_types
+
+            if getattr(config, "model_type", None) in backend_types():
+                gen_kwargs.setdefault("seed", args.seed)
         if draft_model is not None:
             gen_kwargs["draft_model"] = draft_model
             gen_kwargs["draft_kind"] = args.draft_kind

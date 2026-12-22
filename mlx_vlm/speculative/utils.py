@@ -139,6 +139,8 @@ def make_speculative_batch(
 
 
 def speculative_prefill_kwargs(draft_kind: str, drafter) -> dict:
+    if draft_kind == "solospec":
+        return {}
     if draft_kind == "mtp":
         return {"return_hidden": True, "return_shared_kv": True}
     if draft_kind == "eagle3":
@@ -374,6 +376,17 @@ def run_speculative_rounds(
 ) -> Generator[Tuple[Any, mx.array], None, None]:
     B = input_ids.shape[0]
     _validate_speculative_sampling(draft_model, sampler_is_greedy)
+
+    if draft_kind == "solospec":
+        yield from draft_model.rounds(
+            model,
+            prompt_cache,
+            first_token,
+            logprobs,
+            max_tokens,
+            sampler=None if sampler_is_greedy else sampler,
+        )
+        return
 
     if draft_kind == "mtp":
         shared_kv_states = last_outputs.shared_kv_states

@@ -1,5 +1,6 @@
 import json
 import logging
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from .dflash2 import DFlash2DraftModel
@@ -9,7 +10,7 @@ from .mtp_split import get_mtp_splitter
 from .muse_glimmer_assistant import MuseGlimmerAssistantDraftModel
 from .qwen3_dflash import DFlashDraftModel
 
-KNOWN_DRAFTER_KINDS = {"dflash", "mtp", "eagle3"}
+KNOWN_DRAFTER_KINDS = {"dflash", "mtp", "eagle3", "solospec"}
 
 # Drafter HF ``model_type`` → required round-loop kind. Anything not listed
 # here falls back to ``DEFAULT_DRAFTER_KIND`` when the caller didn't pass one.
@@ -39,6 +40,7 @@ DRAFTER_KIND_BY_MODEL_TYPE = {
     "laguna": "dflash",
     "muse_glimmer_assistant": "dflash",
     "qwen3_dspark": "dflash",
+    "solospec": "solospec",
 }
 
 DEFAULT_DRAFTER_KIND = "dflash"
@@ -118,12 +120,19 @@ def validate_drafter_compatibility(
 
 
 def _read_drafter_config(model_path) -> dict:
-    """Read the drafter's HF ``config.json`` without loading weights. Returns an
-    empty dict when the config can't be read."""
+    """Identify a draft-only adapter or read a drafter config without loading weights."""
     try:
+        model_path = Path(model_path)
+        folder = model_path.parent if model_path.is_file() else model_path
+        adapter = folder / "adapter_config.json"
+        if adapter.is_file() and not (folder / "config.json").is_file():
+            with adapter.open() as f:
+                metadata = json.load(f)
+            if isinstance(metadata, dict) and "solospec" in metadata:
+                return {"model_type": "solospec"}
         with open(model_path / "config.json") as f:
             return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError):
         return {}
 
 
@@ -206,7 +215,14 @@ def resolve_drafter_kind(
 
 
 def load_drafter(
-    path_or_repo: str, kind: Optional[str] = None, **kwargs
+    path_or_repo: str,
+    kind: Optional[str] = None,
+    *,
+    target_model=None,
+    solospec_litetree: Optional[str] = None,
+    solospec_hedge: Optional[float] = None,
+    draft_bits: Optional[int] = None,
+    **kwargs,
 ) -> Tuple[object, str]:
     """Load a speculative drafter and return ``(model, resolved_kind)``.
 
@@ -217,15 +233,46 @@ def load_drafter(
 
     Registered native checkpoints can be passed directly: their bundled drafter
     tensors are loaded in memory through the shared splitter registry.
+    Pass target_model to precompute SoloSpec projections immediately. Otherwise
+    they are prepared on the first validation against a target.
+    SoloSpec requires a LiteTree head, loaded from lite.safetensors beside
+    the adapter or the explicit solospec_litetree path. Set draft_bits=4
+    to quantize only the draft projections.
+    At positive temperatures, trees use Gumbel hedging (weight 0.5).
+    Pass solospec_hedge=0 to sample without tilting the proposals.
     """
     if kind is not None and kind not in KNOWN_DRAFTER_KINDS:
         raise ValueError(
             f"Unknown drafter kind {kind!r}. Known: {sorted(KNOWN_DRAFTER_KINDS)}"
         )
+    for key in kwargs:
+        if key.startswith("solospec_"):
+            raise TypeError(f"Unknown SoloSpec option {key!r}")
     from ...utils import get_model_path, load_model
 
     path = get_model_path(path_or_repo)
     config = _read_drafter_config(path)
+    if config.get("model_type") == "solospec" or (
+        kind == "solospec"
+        and not _expected_drafter_kind(config.get("model_type"), config)
+    ):
+        from .solospec import SoloSpecDrafter
+
+        model = SoloSpecDrafter(
+            path,
+            draft_bits=draft_bits,
+            litetree=solospec_litetree,
+            hedge=solospec_hedge,
+        )
+        if target_model is not None:
+            model.validate_target_compatibility(target_model)
+        return model, resolve_drafter_kind(path, kind, config=model.config)
+    if (
+        solospec_litetree is not None
+        or solospec_hedge is not None
+        or draft_bits is not None
+    ):
+        raise ValueError("SoloSpec options and draft_bits require a SoloSpec adapter.")
     splitter = get_mtp_splitter(source_config=config)
     if splitter is not None:
         model = splitter.load(path, source_config=config, **kwargs)

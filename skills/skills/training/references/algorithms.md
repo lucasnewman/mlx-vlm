@@ -10,6 +10,7 @@
 | `dpo` | `prompt`, `chosen`, `rejected` | Compares against a frozen copy of the model, which keeps it close to its original behaviour. | Loads the model twice |
 | `grpo` | `prompt`, `answer`, and a reward function | The model writes several answers per step and is rewarded for better ones. | Slowest: generates every step |
 | `ppo` | `prompt`, `answer`, and a reward function | Reuses sampled answers for multiple clipped policy updates. | Stores a buffer of rollouts |
+| `solospec` | Text `prompt` or messages ending in a user request | Trains an attention adapter for dense BF16 Qwen3 on Metal. | Online generation, then a separate LiteTree fit |
 
 ## Choosing
 
@@ -27,6 +28,7 @@ Read the defaults and help in `describe` for the chosen algorithm.
 - `orpo`: `beta` and `eps`.
 - `grpo`: `group_size` (answers written per prompt), `max_completion_length` (must be below `max_seq_length`), `temperature`, `top_p`, `top_k`, `reward_functions`, `reward_weights`, and `reward_functions_file` for custom rewards. `describe` lists the built-in reward functions as `reward_functions`.
 - `ppo` uses the GRPO reward and sampling options. Each buffer is trained for `ppo_epochs` passes (default 2). With `group_size` set to 1, use at least two prompts per rank so the trainer can normalize rewards across the batch.
+- `solospec` counts blocks with `iters`. Use one worker, `batch_size` 1 and eager execution. Restarting restores only the adapter weights. Fit the required LiteTree head with `python -m mlx_vlm.trainer.vlm.solospec.train_litetree --model MODEL --adapter DIR --data PROMPTS.jsonl`. Use the same base revision and pass `DIR` as `--draft-model` for generation. For a 4-bit draft, add `--draft-bits 4` when fitting the head and generating.
 
 ## Notes on `grpo`
 

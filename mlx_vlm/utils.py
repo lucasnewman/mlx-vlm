@@ -39,7 +39,6 @@ from .quantization.checkpoint import (
 from .quantization.nvfp4 import replace_scaled_quantized_linears
 from .quantization.one_bit import replace_one_bit_modules
 from .tokenizer_utils import load_tokenizer
-from .trainer.peft.utils import apply_lora_layers
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +100,13 @@ GENERATION_CONFIG_DEFAULT_KEYS = (
     "top_k",
     "do_sample",
 )
+
+
+def apply_lora_layers(model, adapter_path):
+    """Import the training stack only when attaching a target-side adapter."""
+    from .trainer.peft.utils import apply_lora_layers as apply
+
+    return apply(model, adapter_path)
 
 
 def apply_generation_config_defaults(model_config, config: dict):

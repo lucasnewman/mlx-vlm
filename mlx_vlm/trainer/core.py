@@ -51,19 +51,10 @@ class TrainingArgs:
 
 
 def grad_checkpoint(layer):
-    """
-    Update all instances of type(layer) to use gradient checkpointing.
-    """
-    fn = type(layer).__call__
+    """Checkpoint this layer class with the shared trainer's per-instance opt-out."""
+    from .common.utils import grad_checkpoint as _grad_checkpoint
 
-    def checkpointed_fn(model, *args, **kwargs):
-        def inner_fn(params, *args, **kwargs):
-            model.update(params)
-            return fn(model, *args, **kwargs)
-
-        return mx.checkpoint(inner_fn)(model.trainable_parameters(), *args, **kwargs)
-
-    type(layer).__call__ = checkpointed_fn
+    return _grad_checkpoint(layer)
 
 
 def get_learning_rate(

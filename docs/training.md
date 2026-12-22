@@ -8,7 +8,8 @@ python -m pip install -e '.[train]'
 
 The CLI is `python -m mlx_vlm.train` (or the installed `mlx_vlm.train`
 command). It uses the same `Trainer`, argument dataclasses, preprocessing,
-callbacks, and MLX engine as the Python API. VLM SFT, ORPO, DPO, GRPO, and PPO are supported.
+callbacks, and MLX engine as the Python API. VLM SFT, ORPO, DPO, GRPO, PPO,
+and [SoloSpec](#solospec) are supported.
 
 ## Notebook and Python API
 
@@ -81,6 +82,129 @@ For ORPO, pass `ORPOTrainingArgs(beta=0.1)` and preference rows; for DPO, pass
 the algorithm automatically, or set `algorithm="orpo"` / `"dpo"` explicitly.
 Load a separate compatible base for DPO. The trainer freezes it and checks its
 model type, image token identifiers, and vocabulary size against the policy.
+
+## SoloSpec
+
+[SoloSpec](https://nvlabs.github.io/SoloSpec/downloads/SoloSpec.pdf) trains
+a drafter from text prompts. First train the attention LoRA that proposes
+tokens. Then fit the LiteTree head that ranks those proposals. Both steps
+use the same frozen Qwen3 model to supply the targets.
+
+Use a supported dense BF16 Qwen3 checkpoint on Apple silicon with Metal.
+The examples below use `mlx-community/Qwen3-0.6B-bf16`. After installing
+the training extra, run the commands in the same shell from the repository root.
+
+### Prepare prompts
+
+Use one JSON object per line. Supply a `prompt` string or a `messages`
+conversation ending in a user request. No reference answers are required.
+
+For a quick check, create a temporary JSONL file with two prompts.
+
+```sh
+DATA="$(mktemp -d)/prompts.jsonl"
+cat > "$DATA" <<'JSONL'
+{"prompt":"Name two colors of the rainbow."}
+{"messages":[{"role":"user","content":"Explain how a compass works."}]}
+JSONL
+```
+
+For a longer run, set `DATA` to the path of your own JSONL file with prompts
+representative of your workload and increase `--iters`.
+Keep separate prompts for testing the trained drafter.
+
+### 1. Train the attention adapter
+
+```sh
+MODEL=mlx-community/Qwen3-0.6B-bf16
+DRAFT=adapters/solospec
+
+python -m mlx_vlm.train --algorithm solospec --model "$MODEL" \
+  --data "$DATA" --output-path "$DRAFT" \
+  --iters 8 --steps-per-report 2 --lora-rank 4 --lora-alpha 8 \
+  --learning-rate 5e-5 --grad-clip 1 --max-completion-length 32 --block-size 16
+```
+
+This writes `adapters.safetensors` and `adapter_config.json`. The trainer
+selects the query, key, value and output projections in every attention layer.
+
+- `--iters` counts draft blocks. Use `--gradient-accumulation-steps` to
+  process several blocks per optimizer update. Keep batch size 1, one
+  worker, eager execution and zero LoRA dropout.
+- `--block-size` accepts 16 or 32 (default 32). The prompt and
+  `--max-completion-length` together must fit within `--max-seq-length`.
+- `--carry-top-k` controls how many candidate tokens contribute to each
+  carried prediction. The default is 8. Set it to 0 to disable carry.
+
+### 2. Fit the LiteTree head
+
+Use the same base revision and the adapter directory from step 1. Match
+the draft precision you plan to use for generation. Omit `--draft-bits 4`
+for a BF16 draft.
+
+```sh
+python -m mlx_vlm.trainer.vlm.solospec.train_litetree \
+  --model "$MODEL" --adapter "$DRAFT" --data "$DATA" --draft-bits 4
+```
+
+By default, the trainer samples up to 512 prompts, generates up to 64 tokens
+per prompt and fits the head for two epochs. Adjust these with `--num-prompts`,
+`--max-tokens` and `--epochs`. Use `--seed` to control prompt selection and
+initialization.
+
+The collected trees stay in memory, so lower the prompt or token limit
+to reduce memory use. The command writes `lite.safetensors` beside the
+adapter and replaces any previous head at that path.
+
+### Use or continue training the drafter
+
+Pass the directory to [SoloSpec generation](usage.md#solospec). Keep the
+adapter separate from the base model so the target's predictions stay unchanged.
+
+```sh
+python -m mlx_vlm.generate --model "$MODEL" --draft-model "$DRAFT" \
+  --draft-bits 4 --temperature 0 --no-enable-thinking --max-tokens 96 \
+  --prompt "Count to five."
+```
+
+To continue training, repeat step 1 with `--resume-adapter-file "$DRAFT"`
+and a fresh `--output-path`. This restores the LoRA weights and starts a
+fresh optimizer. Fit a new head for the updated adapter before generation.
+
+### Train both stages in Python
+
+The same workflow accepts a list of prompt rows. Reload the original base
+before fitting the head so the adapter is applied only to the draft.
+
+```python
+import mlx.optimizers as optim
+from mlx_vlm import load
+from mlx_vlm.trainer import SoloSpecTrainingArgs, Trainer, prepare_model_for_training
+from mlx_vlm.trainer.vlm.solospec.train_litetree import train_litetree
+
+base = "mlx-community/Qwen3-0.6B-bf16"
+directory = "adapters/solospec-python"
+rows = [{"prompt": "How does a compass work?"}, {"prompt": "What is 15% of 80?"}]
+model, processor = load(base)
+prepare_model_for_training(
+    model, target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],
+    lora_rank=4, lora_alpha=8,
+)
+trainer = Trainer(
+    model,
+    SoloSpecTrainingArgs(
+        iters=8, block_size=16, max_completion_length=32, grad_clip=1.0,
+        adapter_file=f"{directory}/adapters.safetensors",
+    ),
+    train_dataset=rows, processing_class=processor,
+    optimizer=optim.AdamW(learning_rate=5e-5),
+)
+trainer.train()
+trainer.save_adapter()
+del trainer, model
+model, processor = load(base)
+train_litetree(model, processor, directory, rows, draft_bits=4)
+```
 
 ## Native multi-token prediction
 

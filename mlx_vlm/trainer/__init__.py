@@ -55,3 +55,5 @@ from .vlm.grpo import GRPOTrainConfig, GRPOTrainingArgs, GRPOVisionDataset
 from .vlm.mtp import attach_mtp_head
 from .vlm.orpo.config import ORPOTrainConfig, ORPOTrainingArgs
 from .vlm.ppo import PPOTrainConfig, PPOTrainingArgs
+from .vlm.solospec.adapter import load_solospec_adapter
+from .vlm.solospec.config import SoloSpecTrainConfig, SoloSpecTrainingArgs

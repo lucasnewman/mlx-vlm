@@ -219,6 +219,10 @@ def apply_lora_layers(model: nn.Module, adapter_path: Union[str, Path]) -> nn.Mo
     and the restored adapters remain trainable.
     """
     weights_path, config = _read_checkpoint(adapter_path)
+    if "solospec" in config:
+        raise ValueError(
+            "Use --draft-model for SoloSpec generation or load_solospec_adapter() for training."
+        )
     if config.get("fine_tune_type") == "full":
         _dequantize_model(model)
         model.load_weights(str(weights_path), strict=True)

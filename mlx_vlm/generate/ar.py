@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import warnings
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -106,7 +106,9 @@ def _position_seed(seed: int, row_id: int, position: int) -> int:
     return int(x & 0xFFFFFFFF)
 
 
-def _position_keys(seed: int, row_ids: List[int], positions: List[int]) -> mx.array:
+def _position_keys(
+    seed: int, row_ids: Sequence[int], positions: Sequence[int]
+) -> mx.array:
     return mx.stack(
         [
             mx.random.key(_position_seed(seed, row, pos))
@@ -149,8 +151,16 @@ class _PositionedTargetSampler:
     ) -> mx.array:
         if logprobs.shape[0] != len(row_ids) or len(row_ids) != len(positions):
             raise ValueError("row_ids and positions must match logprobs batch size.")
-        logprobs = self._apply_top_k(logprobs)
         keys = _position_keys(self.seed, row_ids, positions)
+        return self.sample_with_keys(logprobs, keys)
+
+    def keys_for_range(self, start: int, count: int) -> mx.array:
+        """Single-prompt draws for consecutive generated positions on row zero."""
+        return _position_keys(self.seed, [0] * count, range(start, start + count))
+
+    def sample_with_keys(self, logprobs: mx.array, keys: mx.array) -> mx.array:
+        # A verifier can select keys by logical depth without a host sync.
+        logprobs = self._apply_top_k(logprobs)
         if self.top_p > 0 and self.top_p < 1.0:
             return mx.vmap(self._sample_top_p_one, in_axes=(0, 0))(logprobs, keys)
         return mx.vmap(self._sample_one, in_axes=(0, 0))(logprobs, keys)
@@ -283,9 +293,9 @@ def generate_step(
           When set, the decode loop is replaced by the drafter's speculative
           loop (e.g. DFlash block-diffusion). VLM prefill with image/audio
           is supported via the same ``get_input_embeddings`` path the normal
-          decoder uses; decode itself is text-only. ``temperature`` and
-          ``sampler`` are respected; ``logprobs`` is always ``None`` on the
-          speculative path.
+          decoder uses. SoloSpec with LiteTree accepts one text prompt and
+          supports greedy decoding or the built-in temperature/top-k/top-p sampler.
+          Tokens after the first speculative token have no log probabilities.
         draft_block_size (int, optional): Override the drafter's configured
           block size.
 
@@ -314,15 +324,24 @@ def generate_step(
     )
     temperature = clamp_temperature(temperature)
     sampler_is_greedy = sampler is None and temperature == 0
+    sample_tree = (
+        draft_kind == "solospec"
+        and draft_model is not None
+        and sampler is None
+        and temperature > 0
+    )
     if sampler is None:
         if (
-            seed is not None
+            (seed is not None or sample_tree)
             and temperature > 0
             and min_p == DEFAULT_MIN_P
             and top_n_sigma == DEFAULT_TOP_N_SIGMA
             and not p_less
             and typical_p == 1.0
         ):
+            # An unseeded sampled tree still needs a stable key per request.
+            if seed is None:
+                seed = mx.random.randint(0, 2**31 - 1).item()
             sampler = _PositionedTargetSampler(
                 temperature=temperature,
                 top_p=top_p,
@@ -377,6 +396,25 @@ def generate_step(
         from ..speculative.drafters import validate_drafter_compatibility
 
         validate_drafter_compatibility(model, draft_model, draft_kind)
+        if draft_kind == "solospec":
+            if pixel_values is not None:
+                raise ValueError("SoloSpec requires text prompts.")
+            if not sampler_is_greedy and not (
+                sample_tree and isinstance(sampler, _PositionedTargetSampler)
+            ):
+                raise ValueError(
+                    "SoloSpec sampling requires the "
+                    "built-in temperature/top-k/top-p sampler."
+                )
+            if processors or thinking_budget_criteria is not None:
+                raise ValueError(
+                    "SoloSpec does not support logits processors or a thinking budget."
+                )
+            if any(bits is not None for bits in (kv_bits, kv_key_bits, kv_value_bits)):
+                raise ValueError("SoloSpec requires an unquantized prompt cache.")
+            draft_model.validate_request(
+                input_ids, mask, prompt_cache, draft_block_size
+            )
         speculative_prefill_capture_kwargs = speculative_prefill_kwargs(
             draft_kind, draft_model
         )
@@ -2867,6 +2905,8 @@ class BatchGenerator:
         self.draft_kind = draft_kind
         self.draft_block_size = draft_block_size
         self.greedy_sampling = greedy_sampling or sampler is None
+        if draft_kind == "solospec":
+            raise ValueError("SoloSpec supports only single-prompt generation.")
         if self.draft_model is not None:
             compute_logprobs = False
             top_logprobs_k = 0

@@ -171,6 +171,9 @@ def grad_checkpoint(layer: nn.Module) -> None:
 
     @wraps(original)
     def checkpointed(model, *args, **kwargs):
+        if getattr(model, "_skip_grad_checkpoint", False):
+            return original(model, *args, **kwargs)
+
         def inner(parameters, *args, **kwargs):
             model.update(parameters)
             return original(model, *args, **kwargs)

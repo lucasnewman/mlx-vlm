@@ -12,6 +12,7 @@ from mlx_vlm.trainer.vlm.dpo.config import DPOTrainingArgs
 from mlx_vlm.trainer.vlm.grpo.config import GRPOTrainingArgs
 from mlx_vlm.trainer.vlm.orpo.config import ORPOTrainingArgs
 from mlx_vlm.trainer.vlm.ppo.config import PPOTrainingArgs
+from mlx_vlm.trainer.vlm.solospec.config import SoloSpecTrainingArgs
 
 # Explicit supported combinations, without importing optional modality libraries.
 TASKS = {
@@ -23,6 +24,7 @@ TASKS = {
     ("vlm", "orpo"): ("vlm.orpo.runtime", ORPOTrainingArgs),
     ("vlm", "grpo"): ("vlm.grpo.trainer", GRPOTrainingArgs),
     ("vlm", "ppo"): ("vlm.ppo.trainer", PPOTrainingArgs),
+    ("vlm", "solospec"): ("vlm.solospec.trainer", SoloSpecTrainingArgs),
     # Speech models prepare their own examples and name their objective.
     ("asr", "sft"): ("asr.runtime", CoreTrainingArgs),
     ("asr", "ctc"): ("asr.runtime", CoreTrainingArgs),
@@ -85,6 +87,8 @@ class Trainer:
                     algorithm = "ppo"
                 elif isinstance(args, GRPOTrainingArgs):
                     algorithm = "grpo"
+                elif isinstance(args, SoloSpecTrainingArgs):
+                    algorithm = "solospec"
             if task == "asr":
                 from mlx_vlm.trainer.asr.models import normalize_model
 

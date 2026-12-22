@@ -419,7 +419,7 @@ python -m mlx_vlm.server --model /path/to/offloaded --expert-cache-gb 8
 
 ## Speculative Decoding
 
-Speed up generation 2–3× using a lightweight drafter model that predicts multiple tokens per round, verified in parallel by the target model.
+A drafter predicts multiple tokens per round and the target model verifies them in parallel. Speed depends on the cost of both passes and the number of accepted tokens.
 
 ### CLI
 
@@ -480,6 +480,73 @@ python -m mlx_vlm.generate \
     --prompt "Describe this image." \
     --max-tokens 256 --temperature 0 --enable-thinking
 ```
+
+### SoloSpec
+
+SoloSpec uses an attention adapter to propose tokens and a LiteTree head to
+rank possible continuations. The original model verifies the tree and chooses
+the next tokens. Use a supported dense BF16 Qwen3 checkpoint on Apple silicon
+with Metal and the same model revision you used for training.
+
+Start with a [trained drafter](training.md#solospec). Keep `adapter_config.json`,
+`adapters.safetensors` and `lite.safetensors` in the same directory. The CLI
+detects SoloSpec from the adapter metadata.
+
+#### Generate from the command line
+
+For greedy decoding, pass the directory as `--draft-model`.
+
+```sh
+python -m mlx_vlm.generate \
+  --model mlx-community/Qwen3-0.6B-bf16 \
+  --draft-model adapters/solospec --draft-bits 4 \
+  --temperature 0 --no-enable-thinking --max-tokens 96 --prompt "Name three colors."
+```
+
+For temperature sampling, set `--seed` for repeatable output. The example
+below samples from the full vocabulary. Adjust `--top-k` and `--top-p` to
+restrict the distribution.
+
+```sh
+python -m mlx_vlm.generate \
+  --model mlx-community/Qwen3-0.6B-bf16 \
+  --draft-model adapters/solospec --draft-bits 4 \
+  --temperature 1 --top-k 0 --top-p 1 --seed 1234 \
+  --no-enable-thinking --max-tokens 96 --prompt "Name three colors."
+```
+
+| CLI option | Python argument to `load_drafter` | When to use it |
+|---|---|---|
+| `--draft-bits 4` | `draft_bits=4` | Reduce draft memory. Omit for a BF16 draft. The target stays in BF16. |
+| `--solospec-litetree PATH` | `solospec_litetree="path/to/lite.safetensors"` | Load a matching head stored separately from the adapter. |
+| `--solospec-hedge WEIGHT` | `solospec_hedge=0.5` | Adjust how strongly the sampler's random draws influence branch ranking. The default is 0.5. Use 0 to disable Gumbel hedging or 1 for full weight. Greedy decoding ignores this setting. |
+
+#### Stream from Python
+
+Load the drafter once per target model. Passing `target_model` prepares the
+draft projections immediately so you can reuse them across prompts.
+
+```python
+from mlx_vlm import load
+from mlx_vlm.generate import stream_generate
+from mlx_vlm.prompt_utils import apply_chat_template
+from mlx_vlm.speculative import load_drafter
+
+model, processor = load("mlx-community/Qwen3-0.6B-bf16")
+draft, kind = load_drafter("adapters/solospec", target_model=model, draft_bits=4)
+prompt = apply_chat_template(processor, model.config, "Name three colors.", enable_thinking=False)
+for result in stream_generate(
+    model, processor, prompt=prompt, temperature=0, max_tokens=96,
+    draft_model=draft, draft_kind=kind, enable_thinking=False,
+):
+    print(result.text, end="", flush=True)
+```
+
+Use one unpadded text prompt at a time and a full, unquantized KV cache.
+Leave `--draft-block-size` unset so the adapter supplies its trained value.
+SoloSpec supports the built-in temperature, top-k and top-p sampler. It
+doesn't support server batches, custom samplers, logits processors or
+thinking budgets.
 
 ### Python — Single Sequence
 

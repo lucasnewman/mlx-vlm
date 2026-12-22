@@ -330,6 +330,41 @@ def parse_args(argv=None, *, task="vlm"):
             parser.error(f"{name} must be positive.")
     if args.reference_model and args.algorithm not in {"dpo", "grpo", "ppo"}:
         parser.error("--reference-model is only used by DPO, GRPO or PPO.")
+    if args.algorithm == "solospec":
+        from .speculative.solospec.backend import backend_types
+
+        if (
+            args.quantization_bits is not None
+            or args.quantization_group_size is not None
+        ):
+            parser.error(
+                "SoloSpec requires a dense BF16 base. Use --draft-bits 4 at inference."
+            )
+        if args.epochs is not None:
+            parser.error("SoloSpec counts blocks. Use --iters instead of --epochs.")
+        if args.resume_state:
+            parser.error(
+                "SoloSpec supports weights-only restart via --resume-adapter-file."
+            )
+        if args.export_qat_path:
+            parser.error("SoloSpec cannot fuse draft weights. Use --output-path.")
+        if (
+            args.train_type != "lora"
+            or args.train_vision
+            or args.lora_dropout
+            or args.qat
+            or args.mtp_model
+            or (
+                args.target_modules is not None
+                and not any(
+                    set(args.target_modules) == set(cls.attention_projections)
+                    for cls in backend_types().values()
+                )
+            )
+        ):
+            parser.error(
+                "SoloSpec requires the backend attention LoRA projections with zero dropout."
+            )
     if args.optimizer not in {"adam", "adamw", "sgd", "muon"}:
         parser.error("optimizer must be adam, adamw, sgd, or muon.")
     if (
@@ -788,6 +823,19 @@ def _load_model(task, path, trust_remote_code=False):
 def _configure_model(model, args):
     from .trainer.common.model import prepare_model_for_training
 
+    targets = getattr(args, "target_modules", None)
+    if getattr(args, "algorithm", None) == "solospec":
+        from .speculative.solospec.backend import get_backend
+        from .trainer.vlm.solospec.adapter import load_solospec_adapter
+
+        backend = get_backend(model)
+        backend.validate_target()
+        if targets is not None and set(targets) != set(backend.attention_projections):
+            raise ValueError("SoloSpec target modules do not match this model.")
+        if args.resume_adapter_file:
+            return load_solospec_adapter(model, args.resume_adapter_file)
+        targets = backend.attention_projections
+
     model = prepare_model_for_training(
         model,
         train_type=args.train_type,
@@ -795,7 +843,7 @@ def _configure_model(model, args):
         lora_rank=getattr(args, "lora_rank", 8),
         lora_alpha=getattr(args, "lora_alpha", 16),
         lora_dropout=getattr(args, "lora_dropout", 0),
-        target_modules=getattr(args, "target_modules", None),
+        target_modules=targets,
         quantization_bits=getattr(args, "quantization_bits", None),
         quantization_group_size=getattr(args, "quantization_group_size", None),
         checkpoint_path=getattr(args, "resume_adapter_file", None),
@@ -1047,7 +1095,7 @@ def run(args, settings, training_callback=None):
         if not primary:
             return metrics
         trainer.save_adapter()
-        if "iteration" in metrics:
+        if "iteration" in metrics and args.algorithm != "solospec":
             save_trainer_state(
                 trainer, metrics["iteration"], metrics.get("optimizer_step", 0)
             )
