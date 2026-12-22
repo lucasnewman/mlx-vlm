@@ -17,6 +17,7 @@ KNOWN_DRAFTER_KINDS = {"dflash", "mtp", "eagle3", "solospec"}
 DRAFTER_KIND_BY_MODEL_TYPE = {
     "bailing_hybrid_mtp": "mtp",
     "mellum_mtp": "mtp",
+    "mistral5_mtp": "mtp",
     "nemotron_h_mtp": "mtp",
     "deepseek_v4_mtp": "mtp",
     "ernie5_5_mtp": "mtp",
@@ -121,17 +122,20 @@ def validate_drafter_compatibility(
 
 def _read_drafter_config(model_path) -> dict:
     """Identify a draft-only adapter or read a drafter config without loading weights."""
+    from ...utils import load_config
+
     try:
-        model_path = Path(model_path)
-        folder = model_path.parent if model_path.is_file() else model_path
+        path = Path(model_path)
+        folder = path.parent if path.is_file() else path
         adapter = folder / "adapter_config.json"
-        if adapter.is_file() and not (folder / "config.json").is_file():
+        if adapter.is_file() and not any(
+            (folder / name).is_file() for name in ("config.json", "params.json")
+        ):
             with adapter.open() as f:
                 metadata = json.load(f)
             if isinstance(metadata, dict) and "solospec" in metadata:
                 return {"model_type": "solospec"}
-        with open(model_path / "config.json") as f:
-            return json.load(f)
+        return load_config(model_path)
     except (json.JSONDecodeError, OSError):
         return {}
 

@@ -3074,6 +3074,53 @@ def test_thinking_budget_generation_matches_autoregressive(batch):
     assert drafter.draft_lens
 
 
+def test_dflash2_greedy_routes_through_candidate_selector(monkeypatch):
+    # Greedy (temperature=0) drafting must still run the DFlash2 candidate
+    # selector. Without an override, DFlash2 inherits DFlash's greedy shortcut,
+    # which argmaxes per-position logits and silently bypasses the selector —
+    # the drafter's whole mechanism — collapsing acceptance.
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import CandidateSelector
+
+    calls = {"select": 0}
+    original_select = CandidateSelector.select
+
+    def counting_select(self, *args, **kwargs):
+        calls["select"] += 1
+        return original_select(self, *args, **kwargs)
+
+    monkeypatch.setattr(CandidateSelector, "select", counting_select)
+
+    def decode(use_draft):
+        mx.random.seed(37)
+        target, drafter = dflash_target("dflash2"), dflash_drafter("dflash2")
+        options = (
+            dict(draft_model=drafter, draft_kind="dflash", draft_block_size=5)
+            if use_draft
+            else {}
+        )
+        tokens = [
+            token
+            for token, _ in generate_step(
+                mx.array([[4, 5, 6]]),
+                target,
+                None,
+                None,
+                max_tokens=16,
+                temperature=0,
+                **options,
+            )
+        ]
+        return tokens, drafter if use_draft else None
+
+    reference, _ = decode(use_draft=False)
+    calls["select"] = 0
+    drafted, drafter = decode(use_draft=True)
+
+    assert drafter.draft_lens  # the drafter actually proposed blocks
+    assert calls["select"] > 0  # greedy decoding exercised the selector
+    assert drafted == reference  # speculative decoding stayed lossless
+
+
 def test_acceptance_walk_and_budgets():
     drafts = mx.array([[1, 2, 3], [4, 5, 6]], dtype=mx.int32)
     for retained, budget in product(range(4), (0, 1, 4)):
@@ -5402,6 +5449,38 @@ def test_local_mask_tracks_cache_width():
     assert align(trimmed, 5).tolist() == [[[[True, True, True, False, True]]]]
 
 
+@parametrize(
+    "family,reconcile",
+    [("qwen4_exp_mtp", True), ("deepseek_v4_mtp", True), ("gemma4_assistant", False)],
+)
+def test_drafter_batch_capabilities(family, reconcile):
+    model = module(f"speculative.drafters.{family}").Model
+    assert model.supports_continuous_batching is True
+    assert model.requires_verified_token_reconciliation is reconcile
+    if reconcile:
+        base = module("speculative.drafters.mtp_base").AutoregressiveMTPDraftModel
+        assert "supports_continuous_batching" not in vars(model)
+        assert "requires_verified_token_reconciliation" not in vars(model)
+        assert model.filter_batch is base.filter_batch
+        assert callable(model.accept_verified_tokens_batch)
+
+
+def test_mtp_filter_batch_reorders_seed_cache_and_positions():
+    drafter = module("speculative.drafters.mtp_base").AutoregressiveMTPDraftModel(NS())
+    drafter._seed_token = mx.array([[10], [20], [30]])
+    drafter._seed_hidden = mx.array([[[1]], [[2]], [[3]]])
+    drafter._next_position = mx.array([4, 5, 6])
+    keys = mx.arange(6).reshape(3, 1, 2, 1)
+    drafter._cache = [KVCache()]
+    drafter._cache[0].state = keys, keys + 10
+
+    drafter.filter_batch([2, 0])
+    assert drafter._seed_token.tolist() == [[30], [10]]
+    assert drafter._seed_hidden.tolist() == [[[3]], [[1]]]
+    assert drafter._next_position.tolist() == [6, 4]
+    equal(drafter._cache[0].state, (keys[[2, 0]], keys[[2, 0]] + 10))
+
+
 def test_filter_batch_keeps_padding_and_positions():
     drafter = mtp_drafter("qwen", tiny_config("qwen"))
     drafter.reset(
@@ -6295,3 +6374,106 @@ def test_granite_docling_mtp_generation_matches_autoregressive(
     prompt_ids, prompt_hidden = prefill.call_args.args[:2]
     assert prompt_ids.tolist() == ids.tolist()
     assert prompt_hidden.shape[1] == ids.shape[1]
+
+
+def test_mistral5_ragged_rollback(mistral5_params):
+    from mlx_vlm.models.mistral5 import LanguageModel, TextConfig
+    from mlx_vlm.models.mistral5.config import from_consolidated
+
+    mx.random.seed(19)
+    lm = LanguageModel(
+        TextConfig.from_dict(from_consolidated(mistral5_params)["text_config"])
+    )
+    lm.eval()
+    cache = [
+        ArraysCache(2, [1, 0]) if l.is_linear else BatchKVCache([1, 0])
+        for l in lm.layers
+    ]
+    prompt = mx.array([[0, 1, 3], [1, 4, 5]])
+    lm(prompt, cache=cache)
+    block = mx.array([[8, 9, 10, 11], [12, 13, 14, 15]])
+    hidden, _, states = lm.speculative_verify_hidden(block, cache)
+    assert hidden.shape == (2, 4, 64)
+    lm.rollback_speculative_cache(cache, states, [0, 2], 4)
+    actual = lm(mx.array([[16], [17]]), cache=cache).logits
+    for i, expected in enumerate(([1, 3, 8, 16], [1, 4, 5, 12, 13, 14, 17])):
+        fresh = lm(mx.array([expected])).logits[:, -1:]
+        assert mx.allclose(actual[i : i + 1], fresh, atol=2e-5).item()
+
+
+@pytest.mark.parametrize("shortcut", [True, False])
+def test_mistral5_native_drafter(tmp_path, mistral5_params, shortcut):
+    from mlx_vlm.models.mistral5 import Model, ModelConfig
+    from mlx_vlm.models.mistral5.config import from_consolidated
+    from mlx_vlm.speculative.drafters.mistral5_mtp import Model as Mistral5MTPDraftModel
+    from mlx_vlm.speculative.drafters.mistral5_mtp import (
+        ModelConfig as Mistral5MTPConfig,
+    )
+
+    mistral5_params["mtp"]["shortcut_moe"] = shortcut
+    (tmp_path / "params.json").write_text(json.dumps(mistral5_params))
+    config = ModelConfig.from_dict(from_consolidated(mistral5_params))
+    target = Model(config)
+    original = Mistral5MTPDraftModel(Mistral5MTPConfig(config.text_config, 4))
+    source = {"tok_embeddings.weight": mx.zeros((96, 64))}
+    roots = {
+        "pre_fc_norm_embedding": "mtp_norm_e",
+        "pre_fc_norm_hidden": "mtp_norm_h",
+        "fc": "mtp_linear",
+        "norm": "mtp_norm",
+    }
+    for key, v in tree_flatten(original.parameters()):
+        root, rest = key.split(".", 1)
+        if root in roots:
+            source[f"{roots[root]}.{rest}"] = v
+        elif ".experts." in key:
+            _, _, _, _, fc, field = key.split(".")
+            for i in range(4):
+                name = "weight" if field == "weight" else "weight_scale"
+                source[f"mtp_layers.0.experts.{i}.w{fc[-1]}.{name}"] = v[i].view(
+                    mx.uint8
+                )
+        else:
+            source["mtp_layers." + rest.replace(".ffn.", ".")] = v
+    mx.save_safetensors(
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"), source
+    )
+    draft, kind = load_drafter(str(tmp_path))
+    assert kind == resolve_drafter_kind(tmp_path) == "mtp"
+    assert draft.config.block_size == 4
+    standalone = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    extracted, extracted_kind = load_drafter(str(standalone))
+    assert extracted_kind == "mtp"
+    expected = dict(tree_flatten(original.parameters()))
+    for model in (draft, extracted):
+        for name, value in tree_flatten(model.parameters()):
+            assert mx.array_equal(value, expected[name]).item(), name
+    inputs = mx.array([[1, 2, 3, 4]])
+    hidden = target.language_model(inputs, return_hidden=True).hidden_states[-1]
+
+    def run():
+        draft.reset(target)
+        draft.prefill_from_target_hidden(inputs, hidden, 5, None, greedy=True)
+        return draft.draft_block(5, hidden[:, -1:], None, 4, None, greedy=True)
+
+    tokens = run()
+    assert tokens.shape == (1, 3)
+    assert mx.array_equal(tokens, run()).item()
+
+    def decode(**options):
+        return [
+            int(token)
+            for token, _ in generate_step(
+                inputs,
+                target,
+                None,
+                None,
+                max_tokens=8,
+                temperature=0,
+                prefill_step_size=2,
+                **options,
+            )
+        ]
+
+    target.eval()
+    assert decode(draft_model=draft, draft_kind=kind) == decode()
