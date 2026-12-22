@@ -9,6 +9,8 @@ import mlx.nn as nn
 
 from ...adapter_utils import _read_checkpoint
 
+LITETREE_PREFIX = "litetree."
+
 
 def base_metadata(model, backend):
     path = Path(getattr(model, "model_path", None) or "")
@@ -45,8 +47,19 @@ def check_factors(backend, config, factors):
         )
 
 
-def read_solospec_config(adapter_path):
-    """Validate the adapter metadata before using it to construct the head."""
+def split_litetree_weights(weights):
+    """Separate the ranking head from the strictly checked draft factors."""
+    factors = {k: v for k, v in weights.items() if not k.startswith(LITETREE_PREFIX)}
+    head = {
+        k.removeprefix(LITETREE_PREFIX): v
+        for k, v in weights.items()
+        if k.startswith(LITETREE_PREFIX)
+    }
+    return factors, head
+
+
+def read_solospec_checkpoint(adapter_path):
+    """Read both stages from the same checkpoint, even when binding is deferred."""
     path, config = _read_checkpoint(adapter_path)
     settings = config.get("solospec")
     base = settings.get("base") if isinstance(settings, dict) else None
@@ -69,18 +82,17 @@ def read_solospec_config(adapter_path):
     top_k = settings.get("carry_top_k")
     if type(top_k) is not int or not 0 <= top_k <= vocab_size:
         raise ValueError("Invalid SoloSpec carry_top_k.")
-    return path, config
+    factors, head = split_litetree_weights(mx.load(str(path)))
+    return path, config, factors, head
 
 
-def read_solospec_checkpoint(model, backend, path, config):
-    """Check the base and read the draft factors without mutating the verifier."""
+def validate_solospec_checkpoint(model, backend, config, factors):
+    """Check the base and draft factors without mutating the verifier."""
     if config["solospec"]["base"] != base_metadata(model, backend):
         raise ValueError(
             "Expected a SoloSpec adapter for this base model and revision."
         )
-    weights = mx.load(str(path))
-    check_factors(backend, config, weights)
-    return weights
+    check_factors(backend, config, factors)
 
 
 def fold_projection(source, a, b, params):

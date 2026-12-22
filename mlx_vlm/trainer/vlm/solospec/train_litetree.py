@@ -4,15 +4,18 @@ import argparse
 import math
 from contextlib import closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
+from mlx.utils import tree_flatten
 
 from mlx_vlm import load
 from mlx_vlm.generate import generate_step
 from mlx_vlm.speculative.drafters.solospec import SoloSpecDrafter
 from mlx_vlm.speculative.ops.solospec import top_indices
+from mlx_vlm.speculative.solospec.adapter import LITETREE_PREFIX, split_litetree_weights
 from mlx_vlm.speculative.solospec.litetree import CANDIDATES
 from mlx_vlm.trainer.datasets.loading import load as load_dataset
 from mlx_vlm.trainer.vlm.grpo.dataset import GRPOVisionDataset
@@ -110,6 +113,20 @@ def _collect(model, drafter, dataset, eos, count, max_tokens):
     return data
 
 
+def _save_litetree_head(path, head):
+    """Replace only the head, leaving the existing checkpoint intact on failure."""
+    params = dict(tree_flatten(head.parameters()))
+    head.validate_weights(params)
+    weights, metadata = mx.load(str(path), return_metadata=True)
+    factors, _ = split_litetree_weights(weights)
+    factors.update((LITETREE_PREFIX + name, value) for name, value in params.items())
+    # MLX can still be reading the LoRAs lazily from the original file.
+    with TemporaryDirectory(dir=path.parent) as directory:
+        tmp = Path(directory) / path.name
+        mx.save_safetensors(str(tmp), factors, metadata=metadata)
+        tmp.replace(path)
+
+
 def train_litetree(
     model,
     processor,
@@ -122,14 +139,15 @@ def train_litetree(
     epochs=2,
     seed=0,
 ):
-    """Fit only the ranking head and save it alongside the adapter."""
+    """Fit the ranking head in place and return the combined adapter weights path."""
     if num_prompts < 1 or max_tokens < 2 or epochs < 1 or len(rows) == 0:
         raise ValueError(
             "LiteTree requires prompts, max_tokens >= 2 and at least one epoch."
         )
     mx.random.seed(seed)
     model.eval()
-    drafter = SoloSpecDrafter.for_training(model, adapter, draft_bits=draft_bits)
+    drafter = SoloSpecDrafter(adapter, draft_bits=draft_bits, train_head=True)
+    drafter.validate_target_compatibility(model)
     head = drafter.head
     mask, eos = token_ids(processor, model, backend=drafter.backend)
     if drafter.settings["mask_token_id"] != mask:
@@ -152,9 +170,8 @@ def train_litetree(
         if not math.isfinite(total):
             raise ValueError("Non-finite LiteTree training loss.")
         print(f"Epoch {epoch + 1}/{epochs}  loss {total / size:.4f}")
-    path = drafter.path.with_name("lite.safetensors")
-    head.save_weights(str(path))
-    return path
+    _save_litetree_head(drafter.path, head)
+    return drafter.path
 
 
 def main():
@@ -163,7 +180,10 @@ def main():
         "--model", required=True, help="Original base checkpoint used for the adapter."
     )
     parser.add_argument(
-        "--adapter", required=True, type=Path, help="SoloSpec adapter directory."
+        "--adapter",
+        required=True,
+        type=Path,
+        help="SoloSpec adapter directory or weights file to update in place.",
     )
     parser.add_argument(
         "--data", required=True, help="Prompt JSONL file or dataset directory."
@@ -187,7 +207,7 @@ def main():
     model, processor = load(args.pop("model"))
     rows = load_dataset(args.pop("data"), split="train")
     path = train_litetree(model, processor, rows=rows, **args)
-    print(f"Saved LiteTree head to {path}")
+    print(f"Saved SoloSpec adapter with LiteTree head to {path}")
 
 
 if __name__ == "__main__":

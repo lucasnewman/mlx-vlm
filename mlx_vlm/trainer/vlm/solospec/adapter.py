@@ -8,7 +8,7 @@ from mlx_vlm.speculative.solospec.adapter import (
     base_metadata,
     check_factors,
     read_solospec_checkpoint,
-    read_solospec_config,
+    validate_solospec_checkpoint,
 )
 from mlx_vlm.speculative.solospec.backend import get_backend
 
@@ -81,8 +81,8 @@ def configure_adapter(model, backend, processor, args):
 def load_solospec_adapter(model, adapter_path):
     """Attach a saved draft-only adapter to a fresh, matching base, in place."""
     backend = get_backend(model)
-    path, config = read_solospec_config(adapter_path)
-    weights = read_solospec_checkpoint(model, backend, path, config)
+    _, config, weights, _ = read_solospec_checkpoint(adapter_path)
+    validate_solospec_checkpoint(model, backend, config, weights)
     settings = config["solospec"]
     params = config["lora_parameters"]
     training = model.training

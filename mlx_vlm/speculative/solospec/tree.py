@@ -19,8 +19,8 @@ def accepted_path(proposal, parents, target, remaining):
     return path
 
 
-def hedge_scores(scores, logq, noise, *, weight, temperature, top_k, top_p):
-    """Mix the original edge probabilities with the noise-tilted nucleus.
+def hedge_scores(scores, logq, noise, *, temperature, top_k, top_p):
+    """Give equal weight to the original edges and the noise-tilted nucleus.
 
     The drafter defines one nucleus per depth. All parents at that depth
     reuse the same noise for a given token, even with different edge scores.
@@ -34,10 +34,7 @@ def hedge_scores(scores, logq, noise, *, weight, temperature, top_k, top_p):
         mass = mx.cumsum(mx.softmax(q, axis=-1), axis=-1, inclusive=False)
         keep = keep & (mass < top_p)
     tilted = mx.where(keep[:, None, :], scores + noise[:, None, :], -float("inf"))
-    return mx.log(
-        (1 - weight) * mx.softmax(scores, axis=-1)
-        + weight * mx.softmax(tilted, axis=-1)
-    )
+    return mx.log(0.5 * (mx.softmax(scores, axis=-1) + mx.softmax(tilted, axis=-1)))
 
 
 class TreeBlock(SoloSpecBlock):
@@ -51,7 +48,7 @@ class TreeBlock(SoloSpecBlock):
         logq = logq - mx.logsumexp(logits.astype(mx.float32), axis=-1, keepdims=True)
         features = (ids, logq, hidden)
         scores = drafter.head(self.backend.embed_tokens, *features)
-        if sampler is not None and drafter.hedge:
+        if sampler is not None:
             # Match categorical's vocabulary-wide Gumbel draw before
             # gathering the candidate IDs. Only one block is live at a time.
             noise = mx.vmap(lambda k: mx.random.gumbel((logits.shape[-1],), key=k))(
@@ -61,7 +58,6 @@ class TreeBlock(SoloSpecBlock):
                 scores,
                 logq,
                 mx.take_along_axis(noise, ids, axis=-1),
-                weight=drafter.hedge,
                 temperature=sampler.temperature,
                 top_k=sampler.top_k,
                 top_p=sampler.top_p,

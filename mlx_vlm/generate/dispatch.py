@@ -609,18 +609,6 @@ def parse_arguments():
         "Default: auto-detected from the drafter's HF model_type.",
     )
     parser.add_argument(
-        "--solospec-litetree",
-        metavar="PATH",
-        help="Override the default lite.safetensors head beside the SoloSpec adapter.",
-    )
-    parser.add_argument(
-        "--solospec-hedge",
-        type=float,
-        metavar="WEIGHT",
-        help="Gumbel hedge weight for sampled SoloSpec trees (default 0.5). "
-        "Use 0 for unhedged sampling.",
-    )
-    parser.add_argument(
         "--draft-bits",
         type=int,
         choices=[4],
@@ -683,16 +671,10 @@ def parse_arguments():
     )
 
     args = parser.parse_args()
-    if args.solospec_hedge is not None and not 0 <= args.solospec_hedge <= 1:
-        parser.error("--solospec-hedge must be between 0 and 1")
-    if (
-        args.solospec_litetree is not None
-        or args.solospec_hedge is not None
-        or args.draft_bits is not None
-    ) and (not args.draft_model or args.draft_kind not in (None, "solospec")):
-        parser.error(
-            "--draft-bits and --solospec-* options require a SoloSpec --draft-model"
-        )
+    if args.draft_bits is not None and (
+        not args.draft_model or args.draft_kind not in (None, "solospec")
+    ):
+        parser.error("--draft-bits requires a SoloSpec --draft-model")
     return args
 
 
@@ -1492,8 +1474,6 @@ def main():
             args.draft_model,
             kind=args.draft_kind,
             draft_bits=args.draft_bits,
-            solospec_litetree=args.solospec_litetree,
-            solospec_hedge=args.solospec_hedge,
             trust_remote_code=args.trust_remote_code,
         )
         if args.draft_kind is None:

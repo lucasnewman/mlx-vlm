@@ -104,8 +104,8 @@ DRAFT=adapters/solospec
 # DRAFT=adapters/solospec-qwen35
 ```
 
-Train a separate adapter and head for each base revision. Both models use
-text prompts only. The vision encoder stays frozen on Qwen3.5.
+Train one drafter per base model revision. Both models use text prompts only.
+The vision encoder stays frozen on Qwen3.5.
 
 ### Prepare prompts
 
@@ -166,13 +166,16 @@ per prompt and fits the head for two epochs. Adjust these with `--num-prompts`,
 initialization.
 
 The collected trees stay in memory, so lower the prompt or token limit
-to reduce memory use. The command writes `lite.safetensors` beside the
-adapter and replaces any previous head at that path.
+to reduce memory use. The command updates `adapters.safetensors` in place,
+adding the LiteTree head while preserving the LoRA weights. Running it
+again replaces the head. If you pass a specific checkpoint file to
+`--adapter`, only that file is updated.
 
 ### Use or continue training the drafter
 
-Pass the directory to [SoloSpec generation](usage.md#solospec). Keep the
-adapter separate from the base model so the target's predictions stay unchanged.
+Pass the directory containing `adapters.safetensors` and
+`adapter_config.json` to [SoloSpec generation](usage.md#solospec). Keep
+the adapter separate from the base model so the target's predictions stay unchanged.
 
 ```sh
 python -m mlx_vlm.generate --model "$MODEL" --draft-model "$DRAFT" \

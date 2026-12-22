@@ -223,8 +223,6 @@ def load_drafter(
     kind: Optional[str] = None,
     *,
     target_model=None,
-    solospec_litetree: Optional[str] = None,
-    solospec_hedge: Optional[float] = None,
     draft_bits: Optional[int] = None,
     **kwargs,
 ) -> Tuple[object, str]:
@@ -239,11 +237,9 @@ def load_drafter(
     tensors are loaded in memory through the shared splitter registry.
     Pass target_model to precompute SoloSpec projections immediately. Otherwise
     they are prepared on the first validation against a target.
-    SoloSpec requires a LiteTree head, loaded from lite.safetensors beside
-    the adapter or the explicit solospec_litetree path. Set draft_bits=4
-    to quantize only the draft projections.
+    SoloSpec loads the LiteTree head from the adapter.
+    Set draft_bits=4 to quantize only the draft projections.
     At positive temperatures, trees use Gumbel hedging (weight 0.5).
-    Pass solospec_hedge=0 to sample without tilting the proposals.
     """
     if kind is not None and kind not in KNOWN_DRAFTER_KINDS:
         raise ValueError(
@@ -262,21 +258,12 @@ def load_drafter(
     ):
         from .solospec import SoloSpecDrafter
 
-        model = SoloSpecDrafter(
-            path,
-            draft_bits=draft_bits,
-            litetree=solospec_litetree,
-            hedge=solospec_hedge,
-        )
+        model = SoloSpecDrafter(path, draft_bits=draft_bits)
         if target_model is not None:
             model.validate_target_compatibility(target_model)
         return model, resolve_drafter_kind(path, kind, config=model.config)
-    if (
-        solospec_litetree is not None
-        or solospec_hedge is not None
-        or draft_bits is not None
-    ):
-        raise ValueError("SoloSpec options and draft_bits require a SoloSpec adapter.")
+    if draft_bits is not None:
+        raise ValueError("draft_bits requires a SoloSpec adapter.")
     splitter = get_mtp_splitter(source_config=config)
     if splitter is not None:
         model = splitter.load(path, source_config=config, **kwargs)

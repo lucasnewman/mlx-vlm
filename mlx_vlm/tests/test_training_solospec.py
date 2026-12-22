@@ -38,6 +38,7 @@ from mlx_vlm.trainer.losses.solospec import solospec_objective
 from mlx_vlm.trainer.peft.lora_layers import LoRALinear
 from mlx_vlm.trainer.vlm.solospec.rollout import SoloSpecRollout, block_decisions
 from mlx_vlm.trainer.vlm.solospec.train_litetree import (
+    _save_litetree_head,
     _training_example,
     train_litetree,
 )
@@ -412,7 +413,59 @@ requires_metal = pytest.mark.skipif(
 
 
 def _save_head(path, hidden=128):
-    LiteTreeHead(hidden).save_weights(str(path / "lite.safetensors"))
+    _save_litetree_head(path / "adapters.safetensors", LiteTreeHead(hidden))
+
+
+def test_litetree_refit_preserves_checkpoint_and_metadata(tmp_path):
+    make_trainer(tmp_path).save_adapter()
+    path = tmp_path / "0000002_adapters.safetensors"
+    factors = mx.load(str(tmp_path / "adapters.safetensors"))
+    metadata = {"training_iteration": "2"}
+    mx.save_safetensors(str(path), factors, metadata=metadata)
+    head = LiteTreeHead(64)
+    for value in (1.0, 2.0):
+        head.down.bias = mx.full(head.down.bias.shape, value)
+        _save_litetree_head(path, head)
+        weights, saved = mx.load(str(path), return_metadata=True)
+        assert saved == metadata
+        assert set(weights) == set(factors) | {
+            f"litetree.{k}" for k, _ in tree_flatten(head.parameters())
+        }
+        assert all(mx.array_equal(weights[k], v).item() for k, v in factors.items())
+        draft, kind = load_drafter(path)
+        assert kind == "solospec"
+        assert mx.all(draft.head.down.bias == value).item()
+    with pytest.raises(ValueError, match="train_litetree"):
+        load_drafter(tmp_path)
+    before = path.read_bytes()
+    with patch.object(mx, "save_safetensors", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            _save_litetree_head(path, head)
+    assert path.read_bytes() == before
+    head.down.bias = mx.full(head.down.bias.shape, float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        _save_litetree_head(path, head)
+    assert path.read_bytes() == before
+
+
+def test_litetree_requires_valid_embedded_weights(tmp_path):
+    make_trainer(tmp_path).save_adapter()
+    path = tmp_path / "adapters.safetensors"
+    LiteTreeHead(64).save_weights(str(tmp_path / "lite.safetensors"))
+    with pytest.raises(ValueError, match="no LiteTree head"):
+        load_drafter(tmp_path)
+    _save_head(tmp_path, 64)
+    weights = mx.load(str(path))
+    key = "litetree.down.bias"
+    for invalid in (None, mx.full(weights[key].shape, float("nan")), mx.zeros((1,))):
+        bad = weights.copy()
+        if invalid is None:
+            del bad[key]
+        else:
+            bad[key] = invalid
+        mx.save_safetensors(str(path), bad)
+        with pytest.raises(ValueError, match="LiteTree"):
+            load_drafter(tmp_path)
 
 
 def test_unregistered_target_fails_before_adapting(tmp_path):
@@ -534,7 +587,7 @@ def test_train_restart_fit_litetree_and_use_directory(tmp_path):
         load_drafter(second)
     model = _bf16_target().eval()
     params = dict(tree_flatten(model.parameters()))
-    adapter = (second / "adapters.safetensors").read_bytes()
+    adapter = mx.load(str(second / "adapters.safetensors"))
     path = train_litetree(
         model,
         Tokenizer(),
@@ -544,11 +597,24 @@ def test_train_restart_fit_litetree_and_use_directory(tmp_path):
         max_tokens=6,
         epochs=1,
     )
-    assert path == second / "lite.safetensors"
-    assert (second / "adapters.safetensors").read_bytes() == adapter
+    assert path == second / "adapters.safetensors"
+    assert not (second / "lite.safetensors").exists()
+    combined = mx.load(str(path))
+    assert set(combined) == set(adapter) | {
+        f"litetree.{k}" for k, _ in tree_flatten(LiteTreeHead(128).parameters())
+    }
+    for key, value in adapter.items():
+        assert mx.array_equal(combined[key], value).item()
+    resumed = load_solospec_adapter(_bf16_target(), path)
+    trainable = dict(tree_flatten(resumed.trainable_parameters()))
+    assert trainable.keys() == adapter.keys()
+    for key, value in trainable.items():
+        assert mx.array_equal(value, adapter[key]).item()
     assert all(params[k] is v for k, v in tree_flatten(model.parameters()))
     draft, kind = load_drafter(second, target_model=model, draft_bits=4)
     assert mx.any(draft.head.down.weight).item()
+    for key, value in tree_flatten(draft.head.parameters()):
+        assert mx.array_equal(value, combined[f"litetree.{key}"]).item()
     assert draft.settings["carry_top_k"] == 2
     assert kind == resolve_drafter_kind(second) == "solospec"
     decoder = draft.decoder
@@ -794,15 +860,11 @@ def test_tree_noncontiguous_path_cancellation_budget_and_abort(tmp_path):
 
 @requires_metal
 @pytest.mark.parametrize("bits", [None, 4])
-def test_solospec_litetree_generation_and_head_validation(tmp_path, bits):
-
+def test_solospec_litetree_generation(tmp_path, bits):
     make_trainer(tmp_path, model=_bf16_target(), block_size=16).save_adapter()
     model = _bf16_target().eval()
-    file = str(tmp_path / "separate.safetensors")
-    LiteTreeHead(128).save_weights(file)
-    draft, kind = load_drafter(
-        tmp_path, target_model=model, draft_bits=bits, solospec_litetree=file
-    )
+    _save_head(tmp_path)
+    draft, kind = load_drafter(tmp_path, target_model=model, draft_bits=bits)
     assert kind == "solospec" and isinstance(draft.head, LiteTreeHead)
     expected = [
         t
@@ -815,15 +877,6 @@ def test_solospec_litetree_generation_and_head_validation(tmp_path, bits):
     ) as score:
         assert [t for t, _ in _steps(model, draft, 19)] == expected
         assert score.call_count == len(draft.accept_lens) > 0
-    with pytest.raises(ValueError, match="LiteTree"):
-        LiteTreeHead.load(file, 256)
-    bad = mx.load(file)
-    bad["down.bias"][0] = float("nan")
-    mx.save_safetensors(file, bad)
-    with pytest.raises(ValueError, match="finite"):
-        LiteTreeHead.load(file, 128)
-    with pytest.raises(ValueError, match="LiteTree"):
-        LiteTreeHead.load(tmp_path / "missing.safetensors", 128)
 
 
 @requires_metal
@@ -869,12 +922,10 @@ def test_hedge_mixes_parent_probabilities_and_tilts_only_draft_nucleus():
     tilted = prior * [1, 16, 0]
     tilted /= tilted.sum(axis=-1, keepdims=True)
     for k, p in [(2, 1.0), (0, 0.85)]:
-        for weight in [0.0, 0.5, 1.0]:
-            mixed = hedge_scores(
-                scores, logq, noise, weight=weight, temperature=1.0, top_k=k, top_p=p
-            )
-            expected = (1 - weight) * prior + weight * tilted
-            np.testing.assert_allclose(np.array(mx.exp(mixed)), expected, atol=1e-6)
+        mixed = hedge_scores(scores, logq, noise, temperature=1.0, top_k=k, top_p=p)
+        np.testing.assert_allclose(
+            np.array(mx.exp(mixed)), (prior + tilted) / 2, atol=1e-6
+        )
 
 
 def test_tree_gumbel_keys_match_serial_categorical_at_repeated_depths():
@@ -902,20 +953,13 @@ def test_tree_gumbel_keys_match_serial_categorical_at_repeated_depths():
 
 
 @requires_metal
-@pytest.mark.parametrize("weight", [None, 0, 1])
-def test_solospec_hedge_preserves_seeded_decoding(tmp_path, weight):
+def test_gumbel_hedging_preserves_seeded_decoding(tmp_path):
     from mlx_vlm.speculative.solospec import tree
 
     make_trainer(tmp_path, model=_bf16_target(), block_size=16).save_adapter()
     model = _bf16_target().eval()
     _save_head(tmp_path)
-    draft, _ = load_drafter(
-        tmp_path,
-        target_model=model,
-        draft_bits=4,
-        solospec_hedge=weight,
-    )
-    assert draft.hedge == (0.5 if weight is None else weight)
+    draft, _ = load_drafter(tmp_path, target_model=model, draft_bits=4)
     outputs = []
     for seed, temp, k, p in [
         (4, 0, 0, 1.0),
@@ -936,7 +980,7 @@ def test_solospec_hedge_preserves_seeded_decoding(tmp_path, weight):
                 assert [t for t, _ in _steps(model, draft, limit, **opts)] == expected[
                     :limit
                 ]
-            assert mix.called == bool(draft.hedge and temp)
+            assert mix.called == bool(temp)
     assert outputs[1] != outputs[2]
     assert len(list(_steps(model, draft, 4, temperature=1))) == 4
     for opts in (dict(min_p=0.1), dict(sampler=mx.argmax), dict(logit_bias={4: 1})):
@@ -946,35 +990,28 @@ def test_solospec_hedge_preserves_seeded_decoding(tmp_path, weight):
 
 def test_solospec_requires_head_and_compatible_target(tmp_path):
     make_trainer(tmp_path).save_adapter()
-    for opts in ({}, dict(draft_bits=4), dict(solospec_hedge=0)):
+    for bits in (None, 4):
         with pytest.raises(ValueError, match="LiteTree"):
-            load_drafter(tmp_path, **opts)
+            load_drafter(tmp_path, draft_bits=bits)
     _save_head(tmp_path, 64)
     with pytest.raises(ValueError, match="BF16"):
         load_drafter(tmp_path, target_model=tiny_model())
-    with pytest.raises(ValueError, match="LiteTree"):
-        load_drafter(tmp_path, solospec_litetree="missing.safetensors")
-    for opts in (
-        dict(draft_bits=8),
-        dict(solospec_hedge=-1),
-        dict(solospec_hedge=1.1),
-        dict(solospec_hedge=float("nan")),
+    with pytest.raises(ValueError, match="SoloSpec"):
+        load_drafter(tmp_path, draft_bits=8)
+    for name in (
+        "solospec_litetree",
+        "solospec_hedge",
+        "solospec_tree",
+        "solospec_exact",
+        "solospec_one_pass",
     ):
-        with pytest.raises(ValueError, match="SoloSpec"):
-            load_drafter(tmp_path, **opts)
-    for name in ("solospec_tree", "solospec_exact", "solospec_one_pass"):
         with pytest.raises(TypeError, match="SoloSpec"):
             load_drafter(tmp_path, **{name: True})
     path = tmp_path / "other"
     path.mkdir()
     (path / "config.json").write_text('{"model_type":"eagle3"}')
-    for opts in (
-        dict(draft_bits=4),
-        dict(solospec_litetree="head"),
-        dict(solospec_hedge=0),
-    ):
-        with pytest.raises(ValueError, match="SoloSpec"):
-            load_drafter(path, **opts)
+    with pytest.raises(ValueError, match="SoloSpec"):
+        load_drafter(path, draft_bits=4)
 
 
 def test_solospec_cli_options():
@@ -984,22 +1021,12 @@ def test_solospec_cli_options():
         with patch("sys.argv", ["mlx_vlm.generate", *args]):
             return parse_arguments()
 
-    opts = parse("--draft-model", "adapter")
-    assert opts.solospec_litetree is None and opts.solospec_hedge is None
-    for value in ("0", ".5", "1"):
-        opts = parse("--draft-model", "a", "--solospec-hedge", value)
-        assert opts.solospec_hedge == float(value)
-    assert (
-        parse("--draft-model", "a", "--solospec-litetree", "head").solospec_litetree
-        == "head"
-    )
+    assert parse("--draft-model", "adapter").draft_bits is None
     assert parse("--draft-model", "adapter", "--draft-bits", "4").draft_bits == 4
     for flags in (
         ["--draft-bits", "4"],
-        ["--solospec-litetree", "head"],
-        ["--solospec-hedge", "0"],
-        ["--draft-model", "a", "--solospec-hedge", "1.1"],
-        ["--draft-model", "a", "--solospec-hedge", "nan"],
+        ["--draft-model", "a", "--solospec-litetree", "head"],
+        ["--draft-model", "a", "--solospec-hedge", "0.5"],
         ["--draft-model", "a", "--draft-kind", "mtp", "--draft-bits", "4"],
         ["--draft-model", "a", "--solospec-one-pass"],
         ["--draft-model", "a", "--solospec-tree"],

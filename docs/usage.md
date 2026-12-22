@@ -488,11 +488,11 @@ rank possible continuations. The original model verifies the tree and chooses
 the next tokens. Use Apple silicon with Metal and the same dense BF16
 checkpoint revision you used for training. Supported targets include
 `mlx-community/Qwen3-0.6B-bf16` and `Qwen/Qwen3.5-0.8B`. Each checkpoint
-needs its own adapter and LiteTree head.
+needs its own [trained drafter](training.md#solospec).
 
-Start with a [trained drafter](training.md#solospec). Keep `adapter_config.json`,
-`adapters.safetensors` and `lite.safetensors` in the same directory. The CLI
-detects SoloSpec from the adapter metadata.
+Keep `adapters.safetensors` and `adapter_config.json` together. The weights
+file contains both the draft adapter and the LiteTree head. The CLI detects
+SoloSpec from the adapter metadata.
 
 #### Generate from the command line
 
@@ -509,7 +509,8 @@ For Qwen3.5, use `--model Qwen/Qwen3.5-0.8B --draft-model adapters/solospec-qwen
 with the directory you trained for that checkpoint. SoloSpec accepts text
 prompts only, including on models with a vision encoder.
 
-For temperature sampling, set `--seed` for repeatable output. The example
+Sampling automatically uses Gumbel hedging with weight 0.5 to rank branches.
+Greedy decoding skips hedging. Set `--seed` for repeatable output. The example
 below samples from the full vocabulary. Adjust `--top-k` and `--top-p` to
 restrict the distribution.
 
@@ -521,11 +522,8 @@ python -m mlx_vlm.generate \
   --no-enable-thinking --max-tokens 96 --prompt "Name three colors."
 ```
 
-| CLI option | Python argument to `load_drafter` | When to use it |
-|---|---|---|
-| `--draft-bits 4` | `draft_bits=4` | Reduce draft memory. Omit for a BF16 draft. The target stays in BF16. |
-| `--solospec-litetree PATH` | `solospec_litetree="path/to/lite.safetensors"` | Load a matching head stored separately from the adapter. |
-| `--solospec-hedge WEIGHT` | `solospec_hedge=0.5` | Adjust how strongly the sampler's random draws influence branch ranking. The default is 0.5. Use 0 to disable Gumbel hedging or 1 for full weight. Greedy decoding ignores this setting. |
+Use `--draft-bits 4` (or `draft_bits=4` in Python) to reduce draft memory.
+Omit it for a BF16 draft. The target stays in BF16.
 
 #### Stream from Python
 

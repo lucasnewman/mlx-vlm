@@ -1,7 +1,6 @@
 """Parent-conditioned ranking of the drafter's top 20 tokens (SoloSpec §3.2.1)."""
 
 import math
-from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,21 +31,22 @@ class LiteTreeHead(nn.Module):
             layer.bias = mx.zeros_like(layer.bias)
 
     @classmethod
-    def load(cls, path, hidden_size):
-        path = Path(path).expanduser()
-        if path.suffix != ".safetensors" or not path.is_file():
-            raise ValueError(
-                f"Expected a SoloSpec LiteTree head at {path}. "
-                "Train lite.safetensors or pass --solospec-litetree PATH."
-            )
+    def from_weights(cls, weights, hidden_size):
         head = cls(hidden_size)
-        weights = mx.load(str(path))
         try:
             head.load_weights(list(weights.items()), strict=True)
         except ValueError as exc:
             raise ValueError(
                 f"Incompatible SoloSpec LiteTree head for hidden size {hidden_size}: {exc}"
             ) from exc
+        cls.validate_weights(weights)
+        head.set_dtype(mx.float32)
+        head.eval()
+        mx.eval(head.parameters())
+        return head
+
+    @staticmethod
+    def validate_weights(weights):
         floating = all(mx.issubdtype(v.dtype, mx.floating) for v in weights.values())
         if (
             not floating
@@ -57,10 +57,6 @@ class LiteTreeHead(nn.Module):
             raise ValueError(
                 "SoloSpec LiteTree weights must be finite floating-point tensors."
             )
-        head.set_dtype(mx.float32)
-        head.eval()
-        mx.eval(head.parameters())
-        return head
 
     def edge_logits(self, embed, ids, q, hidden):
         # Evaluate every parent/candidate pair at once. The root has no

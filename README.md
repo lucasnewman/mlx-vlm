@@ -273,8 +273,6 @@ Speculative decoding drafts several candidate tokens and verifies them in a sing
 | `--draft-kind` | Override auto-detection with `dflash`, `eagle3`, `mtp` (native/assistant MTP), or [`solospec`](docs/usage.md#solospec) |
 | `--draft-block-size` | Override the drafter's configured block size where supported. SoloSpec uses the trained size. |
 | `--draft-bits 4` | Quantize the SoloSpec draft and keep the target in BF16 |
-| `--solospec-litetree PATH` | Load a LiteTree head stored separately from the SoloSpec adapter |
-| `--solospec-hedge WEIGHT` | Set the Gumbel hedge weight for SoloSpec sampling (0 to 1, default 0.5) |
 
 See [docs/usage.md](docs/usage.md) for Python API examples, including a [standalone batch generation recipe](docs/usage.md#batch-generation).
 
@@ -2086,7 +2084,7 @@ See [docs/usage.md](https://github.com/Neywa-Labs/mlx-vlm/blob/main/docs/usage.m
 
 MLX-VLM supports VLM SFT, ORPO, DPO, GRPO, and PPO with LoRA, QLoRA, DoRA, or full
 fine-tuning. [SoloSpec](docs/training.md#solospec) trains a draft adapter
-and a LiteTree head for dense BF16 Qwen3 and Qwen3.5-0.8B from text prompts alone.
+with a built-in LiteTree head for dense BF16 Qwen3 and Qwen3.5-0.8B from text prompts alone.
 
 Install the training extra for fine-tuning and evaluation.
 
